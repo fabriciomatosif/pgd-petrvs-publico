@@ -1,22 +1,35 @@
-version: "3.9"
 services:
   mariadb:
     image: mariadb:latest
     # container_name: petrvs_db
+    restart: unless-stopped
     ports:
       - "8306:3306"
     volumes:
-      - db_data:/var/lib/mysql      # Define um volume persistente para os dados do MariaDB
-      - ./my.cnf:/etc/mysql/my.cnf  # Certifique-se que este arquivo está corretamente configurado
+      - ./mariadb/data:/var/lib/mysql
+      - ./mariadb/my.cnf:/etc/mysql/my.cnf
     environment:
-      MYSQL_ROOT_PASSWORD: rootpgd   # Define a senha para o root
+      MYSQL_ROOT_PASSWORD: rootpgd
       TZ: America/Sao_Paulo
+
+  adminer:
+    image: adminer:latest
+    restart: unless-stopped
+    ports:
+      - "9080:8080"
+    environment:
+      TZ: America/Sao_Paulo
+      ADMINER_DEFAULT_SERVER: mariadb
+    depends_on:
+      - mariadb
+
   petrvs_php:
-    # image: segescginf/pgdpetrvs:latest  # Substitua pela sua imagem real
+    # image: segescginf/pgdpetrvs:latest
     image: segescginf/pgdpetrvs:2.3.11
+    # container_name: petrvs_php
+    restart: unless-stopped
     environment:
       TZ: America/Sao_Paulo
-    # container_name: petrvs_php
     ports:
       - "800:80"
       - "8443:443"
@@ -25,32 +38,61 @@ services:
         limits:
           cpus: '2.0'
           memory: 4048M
+    depends_on:
+      - mariadb
+      - petrvs_redis
+    command:
+      - /bin/bash
+      - -c
+      - >-
+        mkdir -p /var/www/storage/app/public /var/www/storage/logs &&
+        chown -R www-data:www-data /var/www/storage &&
+        chmod -R 775 /var/www/storage &&
+        service cron start &&
+        (timeout 30 php -r 'while(!@fsockopen("petrvs_redis",6379)||!@fsockopen("mariadb",3306)){sleep(1);}' || true) &&
+        (/var/www/entrypoint.sh || true) &&
+        exec /usr/local/bin/apache2-foreground
     volumes:
-      - "./.env:/var/www/.env"
-      - ./php.ini:/usr/local/etc/php/conf.d/custom-php.ini
+      - ./petrvs_php/.env:/var/www/.env
+      - ./petrvs_php/php.ini:/usr/local/etc/php/conf.d/custom-php.ini
+      - ./petrvs_php/storage/app:/var/www/storage/app
+      - ./petrvs_php/storage/logs:/var/www/storage/logs
+
   petrvs_queue:
     # image: segescginf/pgdpetrvs:latest
     image: segescginf/pgdpetrvs:2.3.11
     # container_name: petrvs_queue
+    restart: unless-stopped
     environment:
       TZ: America/Sao_Paulo
-    command: ["/bin/bash", "-c", "mkdir -p /var/www/storage/logs && chown -R www-data:www-data /var/www/storage && chmod -R 775 /var/www/storage && supervisord -c /etc/supervisor/conf.d/horizon.conf"]
+    command:
+      - /bin/bash
+      - -c
+      - >-
+        mkdir -p /var/www/storage/app/public /var/www/storage/logs &&
+        chown -R www-data:www-data /var/www/storage &&
+        chmod -R 775 /var/www/storage &&
+        (timeout 30 php -r 'while(!@fsockopen("petrvs_redis",6379)||!@fsockopen("mariadb",3306)){sleep(1);}' || true) &&
+        exec supervisord -c /etc/supervisor/conf.d/horizon.conf
     depends_on:
       - petrvs_php
+      - mariadb
+      - petrvs_redis
     volumes:
-      - "./.env:/var/www/.env"
-      - ./php.ini:/usr/local/etc/php/conf.d/custom-php.ini
+      - ./petrvs_php/.env:/var/www/.env
+      - ./petrvs_php/php.ini:/usr/local/etc/php/conf.d/custom-php.ini
+      - ./petrvs_php/storage/app:/var/www/storage/app
+      - ./petrvs_queue/logs:/var/www/storage/logs
     stdin_open: true
     tty: true
+
   petrvs_redis:
     image: redis:alpine
+    # container_name: petrvs_redis
+    restart: unless-stopped
     environment:
       TZ: America/Sao_Paulo
-    # container_name: petrvs_redis
     ports:
       - "6379:6379"
     volumes:
-      - redis-data:/data
-volumes:
-  db_data:  # Declara o volume persistente
-  redis-data:
+      - ./petrvs_redis/data:/data

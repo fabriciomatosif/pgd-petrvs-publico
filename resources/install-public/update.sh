@@ -1,54 +1,111 @@
 #!/bin/bash
+set -euo pipefail
 
-# Script para parar containers, puxar novas imagens e reiniciar containers
+# Script de atualizacao / pos-deploy do Petrvs PGD adaptado para Easypanel e Docker Compose v2.
+# Uso:
+#   ./update.sh              # Atualiza imagens e reinicia stack via docker compose
+#   ./update.sh --easypanel  # Executa apenas pos-deploy nos containers ja atualizados pelo Easypanel
 
-echo "Parando containers..."
-# Parar containers
-docker-compose down
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
-#echo "Limpando Docker..."
-# Limpar as imagens do docker
-#docker container prune -f && docker image prune -f && docker network prune -f && docker builder prune -f
+EASYPANEL_MODE=false
 
-echo "Puxando novas imagens..."
-# Puxar novas imagens
-docker-compose pull
+for arg in "$@"; do
+    case "$arg" in
+        --easypanel)
+            EASYPANEL_MODE=true
+            ;;
+        *)
+            echo "Argumento desconhecido: $arg"
+            echo "Uso: $0 [--easypanel]"
+            exit 1
+            ;;
+    esac
+done
 
-echo "Reiniciando containers em modo detached..."
-# Reiniciar containers em modo detached
-docker-compose up -d
+detect_compose_cmd() {
+    if docker compose version >/dev/null 2>&1; then
+        COMPOSE_CMD=(docker compose)
+    elif command -v docker-compose >/dev/null 2>&1; then
+        COMPOSE_CMD=(docker-compose)
+    else
+        echo "Erro: nem 'docker compose' (v2) nem 'docker-compose' (v1) foram encontrados."
+        exit 1
+    fi
+}
 
-echo "Copiando o .env para o container..."
-# Copia o .env para container
-docker cp .env petrvs_php:/var/www/.env
+find_service_container() {
+    local service="$1"
+    local cid=""
 
-sleep 10
+    if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+        cid="$(docker ps -q \
+            --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+            --filter "label=com.docker.compose.service=${service}" | head -n 1)"
+    fi
 
-#Storage
-echo "Permissão storage/logs..."
-docker exec -it petrvs_php bash -c 'sudo chmod -R 777 /var/www/storage/logs/'
-docker exec -it petrvs_php bash -c 'sudo chmod -R 777 /var/www/storage/'
-docker exec -it petrvs_php bash -c 'sudo chown -R www-data:www-data ./storage/logs/'
-echo "Limpando storage/logs"
-docker exec -it petrvs_php bash -c 'sudo rm -f /var/www/storage/logs/*.log'
-docker exec -it petrvs_php touch /var/www/storage/logs/laravel.log
-docker exec -it petrvs_php chmod 777 /var/www/storage/logs/laravel.log
+    if [ -z "$cid" ] && [ -f "$SCRIPT_DIR/docker-compose.yml" ]; then
+        cid="$("${COMPOSE_CMD[@]}" ps -q "$service" 2>/dev/null | head -n 1 || true)"
+    fi
 
-#Limpar Cache 
-echo "Limpar Cache"
-docker exec petrvs_php bash -c 'php artisan cache:clear'
-docker exec petrvs_php bash -c 'php artisan config:clear'
+    if [ -z "$cid" ]; then
+        local matches
+        matches="$(docker ps -q --filter "label=com.docker.compose.service=${service}")"
+        local count
+        count="$(printf '%s\n' "$matches" | sed '/^$/d' | wc -l | tr -d ' ')"
+        if [ "$count" -eq 1 ]; then
+            cid="$matches"
+        elif [ "$count" -gt 1 ]; then
+            echo "Erro: multiplos containers encontrados para o servico '$service'. Defina COMPOSE_PROJECT_NAME." >&2
+            exit 1
+        fi
+    fi
 
-echo "Executando php artisan migrate..."
-# Execute o shell do container e o comando php artisan migrate
-docker exec petrvs_php bash -c "php artisan migrate"
-docker exec petrvs_php bash -c "php artisan tenants:migrate"
-docker exec petrvs_php bash -c 'php artisan tenants:run db:seed --option="class=DeployPRODSeeder"'
+    if [ -z "$cid" ]; then
+        echo "Erro: container do servico '$service' nao encontrado em execucao." >&2
+        exit 1
+    fi
 
-sleep 10
+    echo "$cid"
+}
 
-echo 'Restart do ambiente de JOBS'
-docker restart petrvs_queue
-echo 'Iniciando CRON'
-docker exec petrvs_php bash -c "service cron start"
-echo " ---- Script concluído. ----"
+detect_compose_cmd
+
+if [ "$EASYPANEL_MODE" = false ]; then
+    echo "Puxando novas imagens..."
+    "${COMPOSE_CMD[@]}" pull
+
+    echo "Aplicando containers atualizados..."
+    "${COMPOSE_CMD[@]}" up -d --remove-orphans
+    sleep 5
+else
+    echo "Modo Easypanel: pulando pull/up (gerenciado pelo painel)."
+fi
+
+PHP_CONTAINER="$(find_service_container petrvs_php)"
+QUEUE_CONTAINER="$(find_service_container petrvs_queue)"
+
+echo "Ajustando permissoes de /var/www/storage (sem apagar logs existentes)..."
+docker exec "$PHP_CONTAINER" bash -c \
+    'mkdir -p /var/www/storage/app/public /var/www/storage/logs && touch /var/www/storage/logs/laravel.log && chown -R www-data:www-data /var/www/storage && chmod -R 775 /var/www/storage'
+
+echo "Limpando caches..."
+docker exec "$PHP_CONTAINER" php artisan optimize:clear
+
+echo "Executando migrations e seeders..."
+docker exec "$PHP_CONTAINER" php artisan migrate --force
+docker exec "$PHP_CONTAINER" php artisan tenants:migrate
+docker exec "$PHP_CONTAINER" php artisan tenants:seed --class=DeployPRODSeeder
+
+echo "Recriando cache de configuracao e link de storage..."
+docker exec "$PHP_CONTAINER" php artisan config:cache
+docker exec "$PHP_CONTAINER" php artisan storage:link || true
+
+echo "Reiniciando ambiente de JOBS (Horizon)..."
+docker restart "$QUEUE_CONTAINER" >/dev/null
+
+echo "Garantindo CRON ativo..."
+docker exec "$PHP_CONTAINER" bash -c 'service cron status >/dev/null 2>&1 || service cron start'
+
+echo "---- Script concluido. ----"

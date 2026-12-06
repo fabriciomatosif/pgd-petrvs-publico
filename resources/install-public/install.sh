@@ -1,16 +1,87 @@
 #!/bin/bash
+set -euo pipefail
 
-# Verificar se o arquivo .env já existe
-if [ ! -f .env ]; then
-    # Criar o conteúdo do arquivo .env
-    cat <<EOF > .env
+# Script de instalacao inicial do Petrvs PGD adaptado para Easypanel e Docker Compose v2.
+# Uso:
+#   ./install.sh              # Ambiente Docker Compose local/VPS
+#   ./install.sh --easypanel  # Containers ja iniciados pelo Easypanel (pula up/pull)
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+ENV_FILE="$SCRIPT_DIR/petrvs_php/.env"
+APP_SCHEME="https://"
+EASYPANEL_MODE=false
+
+for arg in "$@"; do
+    case "$arg" in
+        --easypanel)
+            EASYPANEL_MODE=true
+            ;;
+        *)
+            echo "Argumento desconhecido: $arg"
+            echo "Uso: $0 [--easypanel]"
+            exit 1
+            ;;
+    esac
+done
+
+sed_in_place() {
+    local expr="$1"
+    local file="$2"
+    local tmp_file
+    tmp_file="$(mktemp)"
+    sed "$expr" "$file" > "$tmp_file"
+    mv "$tmp_file" "$file"
+}
+
+detect_compose_cmd() {
+    if docker compose version >/dev/null 2>&1; then
+        COMPOSE_CMD=(docker compose)
+    elif command -v docker-compose >/dev/null 2>&1; then
+        COMPOSE_CMD=(docker-compose)
+    else
+        echo "Erro: nem 'docker compose' (v2) nem 'docker-compose' (v1) foram encontrados."
+        exit 1
+    fi
+}
+
+prepare_directories() {
+    mkdir -p \
+        "$SCRIPT_DIR/mariadb/data" \
+        "$SCRIPT_DIR/petrvs_php/storage/app/public" \
+        "$SCRIPT_DIR/petrvs_php/storage/logs" \
+        "$SCRIPT_DIR/petrvs_queue/logs" \
+        "$SCRIPT_DIR/petrvs_redis/data"
+
+    if [ ! -f "$SCRIPT_DIR/mariadb/my.cnf" ]; then
+        cat <<'EOF' > "$SCRIPT_DIR/mariadb/my.cnf"
+[mysqld]
+character-set-server = utf8mb4
+collation-server = utf8mb4_general_ci
+max_allowed_packet=64M
+EOF
+    fi
+
+    if [ ! -f "$SCRIPT_DIR/petrvs_php/php.ini" ]; then
+        echo "memory_limit = 512M" > "$SCRIPT_DIR/petrvs_php/php.ini"
+    fi
+
+    if [ "$(id -u)" -eq 0 ]; then
+        chown -R 33:33 "$SCRIPT_DIR/petrvs_php/storage" "$SCRIPT_DIR/petrvs_queue/logs"
+    fi
+}
+
+create_default_env() {
+    if [ ! -f "$ENV_FILE" ]; then
+        cat <<'EOF' > "$ENV_FILE"
 APP_NAME=Petrvs
-APP_ENV=local
+APP_ENV=production
 APP_KEY=base64:U3I8G1vro0qdHqYIlHfQYPSTr8dqZIOrLt5Xrd8zE0U=
-APP_DEBUG=true
-APP_URL=http://localhost/
+APP_DEBUG=false
+APP_URL=https://pgd.ifnmg.edu.br
 
-CENTRAL_DOMAINS=localhost
+CENTRAL_DOMAINS=pgd.ifnmg.edu.br
 
 LOG_CHANNEL=stack
 LOG_LEVEL=debug
@@ -18,19 +89,19 @@ LOG_LEVEL=debug
 DB_CONNECTION=mysql
 DB_HOST=mariadb
 DB_PORT=3306
-DB_DATABASE=petrvs_db
+DB_DATABASE=ifnmg_db
 DB_USERNAME=root
 DB_PASSWORD=rootpgd
 
 LOG_CONNECTION=log
 LOG_HOST=mariadb
 LOG_PORT=3306
-LOG_DATABASE=petrvs_logs_db
+LOG_DATABASE=ifnmg_logs_db
 LOG_USERNAME=root
 LOG_PASSWORD=rootpgd
-LOG_TRAFFIC=false
-LOG_CHANGES=false
-LOG_ERRORS=false
+LOG_TRAFFIC=true
+LOG_CHANGES=true
+LOG_ERRORS=true
 
 BROADCAST_DRIVER=log
 CACHE_DRIVER=redis
@@ -39,12 +110,11 @@ QUEUE_CONNECTION=redis
 SESSION_LIFETIME=1200
 SESSION_DRIVER=custom-database
 SESSION_CONNECTION=mysql
-SESSION_DOMAIN=localhost
+SESSION_DOMAIN=pgd.ifnmg.edu.br
 SESSION_SAME_SITE=none
 SESSION_SECURE_COOKIE=true
 SESSION_HTTP_ONLY=true
-SESSION_SECURE_COOKIE=true
-SANCTUM_STATEFUL_DOMAINS=localhost:80,localhost:443
+SANCTUM_STATEFUL_DOMAINS=pgd.ifnmg.edu.br,pgd.ifnmg.edu.br:80,pgd.ifnmg.edu.br:443
 
 MEMCACHED_HOST=127.0.0.1
 
@@ -59,7 +129,7 @@ MAIL_USERNAME=
 MAIL_PASSWORD=
 MAIL_ENCRYPTION=ssl
 MAIL_FROM_ADDRESS=
-MAIL_FROM_NAME="\${APP_NAME}"
+MAIL_FROM_NAME="${APP_NAME}"
 
 AWS_ACCESS_KEY_ID=
 AWS_SECRET_ACCESS_KEY=
@@ -72,506 +142,249 @@ PUSHER_APP_KEY=
 PUSHER_APP_SECRET=
 PUSHER_APP_CLUSTER=mt1
 
-MIX_PUSHER_APP_KEY="\${PUSHER_APP_KEY}"
-MIX_PUSHER_APP_CLUSTER="\${PUSHER_APP_CLUSTER}"
-
+MIX_PUSHER_APP_KEY="${PUSHER_APP_KEY}"
+MIX_PUSHER_APP_CLUSTER="${PUSHER_APP_CLUSTER}"
 EOF
-fi
-
-
-# Saudação
-echo "Instalação do sistema PetrvsPGD 2.0 - MGI"
-
-# Função para determinar o ambiente (local ou produção)
-get_environment() {
-    echo "Você está instalando em um ambiente local ou de produção?"
-    select environment in "Local" "Produção"; do
-        case $environment in
-            "Produção")
-                APP_URL="https://"
-                break
-                ;;
-            "Local")
-                APP_URL="http://"
-                break
-                ;;
-            *)
-                echo "Opção inválida. Por favor, selecione 1 para Local ou 2 para Produção."
-                ;;
-        esac
-    done
-}
-
-# Chama a função para determinar o ambiente
-get_environment
-
-# Função para verificar o sistema operacional
-check_os() {
-    if [ -f /etc/os-release ]; then
-        source /etc/os-release
-        OS=$ID
-    elif [ -f /etc/redhat-release ]; then
-        OS="redhat"
+        echo "Arquivo $ENV_FILE criado."
     else
-        echo "Sistema operacional não suportado."
-        exit 1
+        echo "Arquivo $ENV_FILE ja existe; mantendo configuracoes atuais."
     fi
 }
 
-# Função para verificar se o Docker está instalado
-check_docker_installed() {
-    if ! command -v docker &>/dev/null; then
-        echo "Docker não está instalado."
-        return 1
-    fi
-    echo "Docker já está instalado."
-    return 0
-}
+update_env_var() {
+    local prompt="$1"
+    local var_name="$2"
+    local copy_var="${3:-}"
+    local value
 
-# Função para instalar o Docker
-install_docker() {
-    if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
-        sudo apt-get update
-        sudo apt-get install -y docker.io
-    elif [ "$OS" = "centos" ] || [ "$OS" = "fedora" ] || [ "$OS" = "redhat" ]; then
-        sudo yum install -y docker-ce
-    elif [ "$OS" = "alpine" ]; then
-        sudo apk update
-        sudo apk add docker
+    printf "%s\n" "$prompt"
+    read -r -p "=> " value
+    if [ -z "$value" ]; then
+        return 0
+    fi
+
+    if [ "$var_name" = "CENTRAL_DOMAINS" ]; then
+        value="${value#https://}"
+        value="${value#http://}"
+        value="${value%/}"
+    fi
+
+    local escaped_val="${value//\\/\\\\}"
+    escaped_val="${escaped_val//&/\\&}"
+    escaped_val="${escaped_val//|/\\|}"
+
+    if [ "$var_name" = "CENTRAL_DOMAINS" ]; then
+        sed_in_place "s|^CENTRAL_DOMAINS=.*|CENTRAL_DOMAINS=$escaped_val|" "$ENV_FILE"
+        sed_in_place "s|^SESSION_DOMAIN=.*|SESSION_DOMAIN=$escaped_val|" "$ENV_FILE"
+        sed_in_place "s|^APP_URL=.*|APP_URL=${APP_SCHEME}${escaped_val}|" "$ENV_FILE"
+        sed_in_place "s|^SANCTUM_STATEFUL_DOMAINS=.*|SANCTUM_STATEFUL_DOMAINS=$escaped_val,$escaped_val:80,$escaped_val:443|" "$ENV_FILE"
     else
-        echo "Instalação do Docker não suportada neste sistema."
-        return 1
-    fi
-}
-
-# Função para verificar se o Docker Compose está instalado
-check_docker_compose_installed() {
-    if ! command -v docker-compose &>/dev/null; then
-        echo "Docker Compose não está instalado."
-        return 1
-    fi
-    echo "Docker Compose já está instalado."
-    return 0
-}
-
-# Função para instalar o Docker Compose
-install_docker_compose() {
-    if ! check_docker_compose_installed; then
-        if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
-            sudo apt-get update
-            sudo apt-get install -y docker-compose
-        elif [ "$OS" = "centos" ] || [ "$OS" = "fedora" ] || [ "$OS" = "redhat" ]; then
-            sudo yum install -y epel-release
-            sudo yum install -y python3-pip
-            sudo pip3 install docker-compose
-        elif [ "$OS" = "alpine" ]; then
-            sudo apk update
-            sudo apk add docker-compose
-        else
-            echo "Instalação do Docker Compose não suportada neste sistema."
-            return 1
+        sed_in_place "s|^${var_name}=.*|${var_name}=${escaped_val}|" "$ENV_FILE"
+        if [ -n "$copy_var" ]; then
+            sed_in_place "s|^${copy_var}=.*|${copy_var}=${escaped_val}|" "$ENV_FILE"
         fi
-    else
-        echo "Docker Compose já está instalado."
     fi
 }
 
-# Função para perguntar ao usuário se deseja instalar o Docker e o Docker Compose
-ask_install_docker_and_compose() {
-    if ! check_docker_installed; then
-        echo "Deseja instalar o Docker?"
-        select install_docker in "Sim" "Não"; do
-            case $install_docker in
-                Sim)
-                    echo "Instalando Docker..."
-                    install_docker
-                    echo "Docker instalado com sucesso."
-                    break
-                    ;;
-                Não)
-                    echo "Ok, continuando sem instalar o Docker."
-                    break
-                    ;;
-                *)
-                    echo "Opção inválida. Por favor, selecione 1 para Sim ou 2 para Não."
-                    ;;
-            esac
-        done
+find_service_container() {
+    local service="$1"
+    local cid=""
+
+    if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+        cid="$(docker ps -q \
+            --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+            --filter "label=com.docker.compose.service=${service}" | head -n 1)"
     fi
 
-    if ! check_docker_compose_installed; then
-        echo "Deseja instalar o Docker Compose?"
-        select install_docker_compose in "Sim" "Não"; do
-            case $install_docker_compose in
-                Sim)
-                    echo "Instalando Docker Compose..."
-                    install_docker_compose
-                    echo "Docker Compose instalado com sucesso."
-                    break
-                    ;;
-                Não)
-                    echo "Ok, continuando sem instalar o Docker Compose."
-                    break
-                    ;;
-                *)
-                    echo "Opção inválida. Por favor, selecione 1 para Sim ou 2 para Não."
-                    ;;
-            esac
-        done
+    if [ -z "$cid" ] && [ -f "$SCRIPT_DIR/docker-compose.yml" ]; then
+        cid="$("${COMPOSE_CMD[@]}" ps -q "$service" 2>/dev/null | head -n 1 || true)"
     fi
-}
-# Verifica o sistema operacional
-check_os
 
-# Chama a função para perguntar ao usuário
-ask_install_docker_and_compose
-
-# Função para ler a entrada do usuário e atualizar o arquivo .env
-update_env() {
-    # Verifica se o arquivo .env existe
-    if [ -f .env ]; then
-        # Pergunta ao usuário com base na descrição fornecida
-        printf "%s\n" "$1"
-        # Pula uma linha após a pergunta e exibe a resposta do usuário
-        read -p "=> " value
-        if [ "$2" = "CENTRAL_DOMAINS" ]; then
-            # Atualiza a variável CENTRAL_DOMAINS no .env
-            sed -i "s/^CENTRAL_DOMAINS=.*/CENTRAL_DOMAINS=$value/" .env
-            sed -i "s/^SESSION_DOMAIN=.*/SESSION_DOMAIN=$value/" .env
-            # Atualiza a variável APP_URL com base em CENTRAL_DOMAINS
-            sed -i "s|^APP_URL=.*|APP_URL=$APP_URL$value/|" .env
-            sed -i "s|^SANCTUM_STATEFUL_DOMAINS=.*|SANCTUM_STATEFUL_DOMAINS=$value:80,$value:443|;" .env
-        else
-            # Atualiza a variável no .env
-            sed -i "s/^$2=.*/$2=$value/" .env
-            # Se a variável de cópia for especificada, atualize-a também
-            if [ ! -z "$3" ]; then
-                sed -i "s/^$3=.*/$3=$value/" .env
-            fi
+    if [ -z "$cid" ]; then
+        local matches
+        matches="$(docker ps -q --filter "label=com.docker.compose.service=${service}")"
+        local count
+        count="$(printf '%s\n' "$matches" | sed '/^$/d' | wc -l | tr -d ' ')"
+        if [ "$count" -eq 1 ]; then
+            cid="$matches"
+        elif [ "$count" -gt 1 ]; then
+            echo "Erro: multiplos containers encontrados para o servico '$service'. Defina COMPOSE_PROJECT_NAME." >&2
+            exit 1
         fi
-    else
-        echo "Arquivo .env não encontrado."
+    fi
+
+    if [ -z "$cid" ]; then
+        echo "Erro: container do servico '$service' nao encontrado em execucao." >&2
         exit 1
     fi
+
+    echo "$cid"
 }
 
-# Função para configurar variáveis padrão no arquivo .env
-configure_default_env() {
-    if [ -f .env ]; then
-        mariadb_root_password="rootpgd"
-        sed -i "s/^DB_CONNECTION=.*/DB_CONNECTION=mysql/" .env
-        sed -i "s/^DB_HOST=.*/DB_HOST=mariadb/" .env
-        sed -i "s/^LOG_HOST=.*/LOG_HOST=mariadb/" .env
-        sed -i "s/^DB_PORT=.*/DB_PORT=3306/" .env
-        sed -i "s/^LOG_PORT=.*/LOG_PORT=3306/" .env
-        sed -i "s/^DB_DATABASE=.*/DB_DATABASE=petrvs_db/" .env
-        sed -i "s/^LOG_DATABASE=.*/LOG_DATABASE=petrvs_logs_db/" .env
-        sed -i "s/^DB_USERNAME=.*/DB_USERNAME=root/" .env
-        sed -i "s/^LOG_USERNAME=.*/LOG_USERNAME=root/" .env
-        sed -i "s/^DB_PASSWORD=.*/DB_PASSWORD=$mariadb_root_password/" .env
-        sed -i "s/^LOG_PASSWORD=.*/LOG_PASSWORD=$mariadb_root_password/" .env
-    else
-        echo "Arquivo .env não encontrado."
-        exit 1
-    fi
-}
-
-select_image_tag() {
-    echo "Selecione a tag da imagem:"
-    select image_tag in "Produção" "Desenvolvimento"; do
-        case $image_tag in
-            Produção)
-                IMAGE_TAG="latest"
-                break
-                ;;
-            Desenvolvimento)
-                IMAGE_TAG="dsv"
-                break
-                ;;
-            *)
-                echo "Opção inválida. Por favor, selecione 1 para Produção ou 2 para Desenvolvimento."
-                ;;
-        esac
+get_input() {
+    local prompt="$1"
+    local input=""
+    while [ -z "$input" ]; do
+        read -r -p "$prompt: " input
+        if [ -z "$input" ]; then
+            echo "Entrada invalida. Por favor, tente novamente." >&2
+        fi
     done
+    printf '%s' "$input"
 }
 
-#select_image_tag
-IMAGE_TAG="latest"
-# Função para perguntar ao usuário se deseja levantar o MariaDB
-ask_mariadb() {
-    echo "Deseja levantar o MariaDB?"
-    select use_mariadb in "Sim" "Não"; do
-        case $use_mariadb in
-            Sim)
-                configure_default_env
-                ask_execute_configurations2
-                DOCKER_COMPOSE_CONTENT="
-version: '3.9'
-services:
-  mariadb:
-    image: mariadb:latest
-    container_name: mariadb
-    ports:
-      - '3306:3306'
-    volumes:
-      - db_data:/var/lib/mysql      # Define um volume persistente para os dados do MariaDB
-      - ./my.cnf:/etc/mysql/my.cnf  # Certifique-se que este arquivo está corretamente configurado
-    environment:
-      MYSQL_ROOT_PASSWORD: rootpgd   # Define a senha para o root
-  petrvs_php:
-    image: segescginf/pgdpetrvs:$IMAGE_TAG  # Substitua pela sua imagem real
-    container_name: petrvs_php
-    ports:
-      - '80:80'
-      - '443:443'
-    deploy:
-      resources:
-        limits:
-          cpus: '2.0'
-          memory: 4048M
-    volumes:
-      - ./.env:/var/www/.env
-      - ./php.ini:/usr/local/etc/php/conf.d/custom-php.ini
-  petrvs_queue:
-    image: segescginf/pgdpetrvs:$IMAGE_TAG
-    container_name: petrvs_queue
-    environment:
-      - TZ=America/Bahia
-    command: ['/bin/bash', '-c', 'mkdir -p /var/www/storage/logs && chown -R www-data:www-data /var/www/storage && chmod -R 775 /var/www/storage && supervisord -c /etc/supervisor/conf.d/horizon.conf']
-    depends_on:
-      - petrvs_php
-    volumes:
-      - './.env:/var/www/.env'
-      - ./php.ini:/usr/local/etc/php/conf.d/custom-php.ini
-    stdin_open: true
-    tty: true
-  petrvs_redis:
-    image: redis:alpine
-    container_name: petrvs_redis
-    ports:
-      - '6379:6379'
-volumes:
-  db_data:  # Declara o volume persistente
-"
-                break
-                ;;
-            Não)
-                ask_execute_configurations
-                DOCKER_COMPOSE_CONTENT="
-version: '3.9'
-services:
-  petrvs_php:
-    image: segescginf/pgdpetrvs:$IMAGE_TAG  # Substitua pela sua imagem real
-    container_name: petrvs_php
-    ports:
-      - '80:80'
-      - '443:443'
-    deploy:
-      resources:
-        limits:
-          cpus: '2.0'
-          memory: 4048M
-    volumes:
-      - ./.env:/var/www/.env
-      - ./php.ini:/usr/local/etc/php/conf.d/custom-php.ini
-  petrvs_queue:
-    image: segescginf/pgdpetrvs:$IMAGE_TAG
-    container_name: petrvs_queue
-    environment:
-      - TZ=America/Bahia
-    command: ['/bin/bash', '-c', 'mkdir -p /var/www/storage/logs && chown -R www-data:www-data /var/www/storage && chmod -R 775 /var/www/storage && supervisord -c /etc/supervisor/conf.d/horizon.conf']
-    depends_on:
-      - petrvs_php
-    volumes:
-      - './.env:/var/www/.env'
-      - ./php.ini:/usr/local/etc/php/conf.d/custom-php.ini
-    stdin_open: true
-    tty: true
-  petrvs_redis:
-    image: redis:alpine
-    container_name: petrvs_redis
-    ports:
-      - '6379:6379'
-"
-                break
-                ;;
-            *)
-                echo "Opção inválida. Por favor, selecione 1 para Sim ou 2 para Não."
-                ;;
-        esac
-    done
-}
+echo "=== Instalacao / Configuracao do Petrvs PGD (Easypanel / Compose) ==="
 
-
-
-# Função para perguntar ao usuário se deseja executar as configurações
-ask_execute_configurations() {
-    echo "Deseja configurar o arquivo .env?"
-    select execute_configurations in "Sim" "Não"; do
-        case $execute_configurations in
-            Sim)
-                echo "Configurando o arquivo .env..."
-                # Pergunta e atualiza cada variável do .env
-                update_env "Digite o host do banco de dados" "DB_HOST" "LOG_HOST"
-                update_env "Digite a porta do banco de dados" "DB_PORT" "LOG_PORT"
-                update_env "Digite o nome do banco de dados" "DB_DATABASE"
-                update_env "Digite o nome do banco de dados de logs" "LOG_DATABASE"
-                update_env "Digite o nome de usuário do banco de dados" "DB_USERNAME" "LOG_USERNAME"
-                update_env "Digite a senha do banco de dados" "DB_PASSWORD" "LOG_PASSWORD"
-                update_env "Digite a URL do sistema" "CENTRAL_DOMAINS"
-                echo "Dados configurados com sucesso!"
-                break
-                ;;
-            Não)
-                echo "Ok, as configurações não serão executadas."
-                break
-                ;;
-            *)
-                echo "Opção inválida. Por favor, selecione 1 para Sim ou 2 para Não."
-                ;;
-        esac
-    done
-}
-
-# Função para perguntar ao usuário se deseja executar as configurações adicionais
-ask_execute_configurations2() {
-    echo "Deseja configurar o arquivo .env?"
-    select execute_configurations in "Sim" "Não"; do
-        case $execute_configurations in
-            Sim)
-                echo "Configurando o arquivo .env..."
-                # Pergunta e atualiza cada variável do .env
-                update_env "Digite a URL do sistema" "CENTRAL_DOMAINS"
-                echo "Dados configurados com sucesso!"
-                break
-                ;;
-            Não)
-                echo "Ok, as configurações não serão executadas."
-                break
-                ;;
-            *)
-                echo "Opção inválida. Por favor, selecione 1 para Sim ou 2 para Não."
-                ;;
-        esac
-    done
-}
-
-# Chama a função para perguntar ao usuário
-ask_mariadb
-
-# Função para criar o arquivo docker-compose.yml
-create_docker_compose_file() {
-    echo "$DOCKER_COMPOSE_CONTENT" > docker-compose.yml
-    echo "Arquivo docker-compose.yml criado com sucesso."
-}
-
-reset_docker_compose_file() {
-    if [ -f "docker-compose.yml" ]; then
-        echo "Apagando arquivo docker-compose.yml existente..."
-        rm docker-compose.yml
-    fi
-    echo "Criando novo arquivo docker-compose.yml..."
-    create_docker_compose_file
-}
-reset_docker_compose_file
-
-echo "--- PARANDO DOCKER ---"
-docker-compose down
-
-#if docker volume inspect install_mariadb_data &>/dev/null; then
-#    echo "Removendo o volume do MariaDB..."
-#    docker volume rm install_mariadb_data
-#fi
-
-echo "--- INICIANDO DOCKER ---"
-
-echo "Puxando novas imagens..."
-# Puxar novas imagens
-docker-compose pull
-
-echo "Iniciando containers em modo detached..."
-# Iniciar containers em modo detached
-docker-compose up -d
-
-echo "Copiando o .env para o container..."
-# Copia o .env para container
-docker cp .env petrvs_php:/var/www/.env
-
-# Storage
-echo "Permissão storage/logs..."
-docker exec -it petrvs_php bash -c 'sudo chmod -R 777 /var/www/storage/logs/'
-docker exec -it petrvs_php bash -c 'sudo chmod -R 777 /var/www/storage/'
-docker exec -it petrvs_php bash -c 'sudo chown -R www-data:root ./storage/logs/'
-echo "Limpando storage/logs"
-docker exec -it petrvs_php bash -c 'sudo rm -f /var/www/storage/logs/*.log'
-docker exec -it petrvs_php touch /var/www/storage/logs/laravel.log
-docker exec -it petrvs_php chmod 777 /var/www/storage/logs/laravel.log
-
-echo "Conectando banco de dados..."
-sleep 10
-
-# Cria o schema se ele não existir
-if ! docker exec -it petrvs_php sh -c "php artisan migrate"; then
-     echo "Falha ao conectar ao banco de dados"
+if ! command -v docker >/dev/null 2>&1; then
+    echo "Erro: Docker nao esta instalado neste servidor."
     exit 1
 fi
-echo "Migrando e semeando o banco de dados..."
-docker exec -it petrvs_php sh -c "php artisan tenants:migrate"
-docker exec -it petrvs_php sh -c 'php artisan tenants:run db:seed --option="class=DeployPRODSeeder"'
+detect_compose_cmd
+prepare_directories
+create_default_env
 
-# Limpar Cache
-echo "Limpar Cache"
-docker exec -it petrvs_php bash -c 'php artisan cache:clear'
-docker exec -it petrvs_php bash -c 'php artisan config:clear'
-
-sleep 10
-
-# Reiniciando o container Queue
-echo "Restart do ambiente de JOBS"
-docker restart petrvs_queue
-
-# Iniciar o cronjob
-echo 'Iniciando CRON'
-docker exec -it petrvs_php bash -c 'service cron start'
-
-echo "--- SISTEMA INICIADO ---"
-echo " "
-
-# Função para obter entrada do usuário do Panel SaaS
-get_input() {
-    local prompt=$1
-    local input
-    while true; do
-        read -p "$prompt: " input
-        if [ ! -z "$input" ]; then
-            echo $input
-            break
-        else
-            echo "Entrada inválida. Por favor, tente novamente."
-        fi
+if [ "$EASYPANEL_MODE" = false ]; then
+    echo "Os containers ja estao gerenciados e em execucao pelo Easypanel?"
+    select is_ep in "Sim (Easypanel)" "Nao (subir com docker compose)"; do
+        case "$is_ep" in
+            "Sim (Easypanel)")
+                EASYPANEL_MODE=true
+                break
+                ;;
+            "Nao (subir com docker compose)")
+                EASYPANEL_MODE=false
+                break
+                ;;
+            *)
+                echo "Opcao invalida."
+                ;;
+        esac
     done
+fi
+
+echo "Deseja reconfigurar variaveis do $ENV_FILE agora?"
+select reconfig in "Nao (manter atual)" "Sim"; do
+    case "$reconfig" in
+        "Nao (manter atual)")
+            break
+            ;;
+        "Sim")
+            echo "Ambiente da URL:"
+            select env_proto in "Producao (https://)" "Local (http://)"; do
+                case "$env_proto" in
+                    "Producao (https://)")
+                        APP_SCHEME="https://"
+                        sed_in_place "s|^APP_ENV=.*|APP_ENV=production|" "$ENV_FILE"
+                        sed_in_place "s|^APP_DEBUG=.*|APP_DEBUG=false|" "$ENV_FILE"
+                        break
+                        ;;
+                    "Local (http://)")
+                        APP_SCHEME="http://"
+                        sed_in_place "s|^APP_ENV=.*|APP_ENV=local|" "$ENV_FILE"
+                        sed_in_place "s|^APP_DEBUG=.*|APP_DEBUG=true|" "$ENV_FILE"
+                        break
+                        ;;
+                    *)
+                        echo "Opcao invalida."
+                        ;;
+                esac
+            done
+            update_env_var "Host do banco de dados (deixe vazio para manter)" "DB_HOST" "LOG_HOST"
+            update_env_var "Porta do banco de dados (deixe vazio para manter)" "DB_PORT" "LOG_PORT"
+            update_env_var "Nome do banco principal (deixe vazio para manter)" "DB_DATABASE"
+            update_env_var "Nome do banco de logs (deixe vazio para manter)" "LOG_DATABASE"
+            update_env_var "Usuario do banco (deixe vazio para manter)" "DB_USERNAME" "LOG_USERNAME"
+            update_env_var "Senha do banco (deixe vazio para manter)" "DB_PASSWORD" "LOG_PASSWORD"
+            update_env_var "Dominio do sistema, ex: pgd.ifnmg.edu.br (deixe vazio para manter)" "CENTRAL_DOMAINS"
+            break
+            ;;
+        *)
+            echo "Opcao invalida."
+            ;;
+    esac
+done
+
+if [ "$EASYPANEL_MODE" = false ]; then
+    echo "--- INICIANDO CONTAINERS ---"
+    "${COMPOSE_CMD[@]}" pull
+    "${COMPOSE_CMD[@]}" up -d
+else
+    echo "--- MODO EASYPANEL: usando containers ja gerenciados pelo painel ---"
+fi
+
+PHP_CONTAINER="$(find_service_container petrvs_php)"
+QUEUE_CONTAINER="$(find_service_container petrvs_queue)"
+
+echo "Ajustando permissoes de /var/www/storage..."
+docker exec "$PHP_CONTAINER" bash -c \
+    'mkdir -p /var/www/storage/app/public /var/www/storage/logs && touch /var/www/storage/logs/laravel.log && chown -R www-data:www-data /var/www/storage && chmod -R 775 /var/www/storage'
+
+echo "Aguardando banco de dados..."
+docker exec "$PHP_CONTAINER" php -r '
+for ($i = 0; $i < 30; $i++) {
+    $c = @fsockopen("mariadb", 3306);
+    if ($c) { fclose($c); exit(0); }
+    sleep(2);
 }
+fwrite(STDERR, "Timeout aguardando mariadb:3306\n");
+exit(1);
+'
 
-echo "Vamos configurar o login e senha do administrador do Painel SaaS."
-echo " "
+echo "Executando migrations e seeders (producao)..."
+docker exec "$PHP_CONTAINER" php artisan migrate --force
+docker exec "$PHP_CONTAINER" php artisan tenants:migrate
+docker exec "$PHP_CONTAINER" php artisan tenants:seed --class=DeployPRODSeeder
 
-ADMIN_NAME=$(get_input "Digite o nome do administrador")
-ADMIN_CPF=$(get_input "Digite o CPF do administrador")
-ADMIN_EMAIL=$(get_input "Digite o email do administrador")
-ADMIN_PASSWORD=$(get_input "Digite a senha do administrador")
+echo "Atualizando caches e link simbolico..."
+docker exec "$PHP_CONTAINER" php artisan optimize:clear
+docker exec "$PHP_CONTAINER" php artisan config:cache
+docker exec "$PHP_CONTAINER" php artisan storage:link || true
 
-# Criar ou atualizar o usuário administrador no Laravel usando MD5 para o hash da senha
-docker exec -it petrvs_php php artisan tinker --execute="App\\Models\\PainelUsuario::updateOrCreate(
-    ['email' => '$ADMIN_EMAIL'],
+echo "Reiniciando fila (Horizon) e garantindo cron ativo..."
+docker restart "$QUEUE_CONTAINER" >/dev/null
+docker exec "$PHP_CONTAINER" bash -c 'service cron status >/dev/null 2>&1 || service cron start'
+
+echo "Deseja criar ou atualizar o usuario administrador do Painel SaaS?"
+select create_admin in "Sim" "Nao (ja restaurado via dump)"; do
+    case "$create_admin" in
+        "Sim")
+            ADMIN_NAME="$(get_input "Digite o nome do administrador")"
+            ADMIN_CPF="$(get_input "Digite o CPF do administrador")"
+            ADMIN_EMAIL="$(get_input "Digite o email do administrador")"
+            ADMIN_PASSWORD="$(get_input "Digite a senha do administrador")"
+
+            docker exec -e ADMIN_NAME="$ADMIN_NAME" \
+                        -e ADMIN_CPF="$ADMIN_CPF" \
+                        -e ADMIN_EMAIL="$ADMIN_EMAIL" \
+                        -e ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+                        "$PHP_CONTAINER" php -r '
+require "/var/www/vendor/autoload.php";
+$app = require "/var/www/bootstrap/app.php";
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+App\Models\PainelUsuario::updateOrCreate(
+    ["email" => getenv("ADMIN_EMAIL")],
     [
-        'nome' => '$ADMIN_NAME',
-        'cpf' => '$ADMIN_CPF',
-        'password' => md5('$ADMIN_PASSWORD'),
-        'email_verified_at' => now()
+        "nome" => getenv("ADMIN_NAME"),
+        "cpf" => getenv("ADMIN_CPF"),
+        "password" => md5(getenv("ADMIN_PASSWORD")),
+        "email_verified_at" => now(),
     ]
-)"
-echo " "
-echo "Configuração completa. O administrador pode acessar o sistema com o email '$ADMIN_EMAIL'."
-echo " "
-echo -e "URL do panel: \e[34m$(grep -oP '^APP_URL=\K.*' .env)/panel\e[0m"
-echo -e "URL do sistema: \e[34m$(grep -oP '^APP_URL=\K.*' .env)/login\e[0m"
+);
+echo "Administrador salvo: " . getenv("ADMIN_EMAIL") . PHP_EOL;
+'
+            break
+            ;;
+        "Nao (ja restaurado via dump)")
+            break
+            ;;
+        *)
+            echo "Opcao invalida."
+            ;;
+    esac
+done
+
+APP_URL_CLEAN="$(grep '^APP_URL=' "$ENV_FILE" | head -n 1 | cut -d'=' -f2- | sed 's:/*$::')"
+echo ""
+echo "=== Configuracao concluida ==="
+echo "URL do painel:  ${APP_URL_CLEAN}/panel"
+echo "URL do sistema: ${APP_URL_CLEAN}/login"
