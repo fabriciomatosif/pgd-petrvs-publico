@@ -53,7 +53,7 @@ services:
         (/var/www/entrypoint.sh || true) &&
         exec /usr/local/bin/apache2-foreground
     volumes:
-      - ./petrvs_php/.env:/var/www/.env
+      - .env:/var/www/.env
       - ./petrvs_php/php.ini:/usr/local/etc/php/conf.d/custom-php.ini
       - ./petrvs_php/storage/app:/var/www/storage/app
       - ./petrvs_php/storage/logs:/var/www/storage/logs
